@@ -33,6 +33,7 @@ import (
 	"go.ate.dev/substrate/internal/installdefaults"
 	"go.ate.dev/substrate/internal/substratex509"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	corev1 "k8s.io/api/core/v1"
@@ -64,6 +65,8 @@ type AteletDialer struct {
 	// mu guards ateletConns, pendingClose, and each pooled ateletConn's refs
 	// and evicted state, making lookup, eviction, refcount updates, and insert
 	// atomic so concurrent callers cannot evict or close each other's active conn.
+	// It is held for pool access only, never across a dial — serializing the
+	// dial itself is what dialFlight does, per atelet rather than per dialer.
 	mu sync.Mutex
 	// poolSize is the maximum number of entries held in ateletConns.
 	poolSize int
@@ -80,7 +83,20 @@ type AteletDialer struct {
 	// contextDialer, when set, opens the connection to an atelet's address in
 	// place of a TCP dial.
 	contextDialer func(ctx context.Context, addr string) (net.Conn, error)
+	// dialFlight collapses concurrent pool misses for the same atelet onto a
+	// single dial. One dialer serves every node in the process, so the
+	// exclusion has to be keyed on the atelet rather than held on the dialer:
+	// a cold dial reads and parses the CA bundle off disk, and under a
+	// dialer-wide lock every other node's callers — including pool hits —
+	// wait behind it. Keyed on pod UID and IP together, so a pod that kept its
+	// UID but moved IP is not handed an in-flight dial to its old address.
+	dialFlight singleflight.Group
 }
+
+// maxAcquireAttempts bounds how often DialForAteletOnNode re-dials when the
+// connection a flight produced is evicted before this caller could take a ref
+// on it, which takes poolSize other inserts inside that window.
+const maxAcquireAttempts = 3
 
 // DialerOption customizes an AteletDialer built by NewAteletDialer.
 type DialerOption func(*AteletDialer)
@@ -229,26 +245,78 @@ func (d *AteletDialer) DialForAteletOnNode(nodeName string) (*grpc.ClientConn, f
 	ateletKey := string(selectedAtelet.ObjectMeta.UID)
 	ateletIP := selectedAtelet.Status.PodIPs[0].IP
 
+	for range maxAcquireAttempts {
+		if c, ok := d.acquireCached(ateletKey, ateletIP); ok {
+			return c.conn, d.releaseFunc(c), nil
+		}
+
+		// One dial per atelet, however many callers miss together; misses on
+		// other atelets take other keys and dial in parallel.
+		dialed, err, _ := d.dialFlight.Do(ateletKey+"\x00"+ateletIP, func() (any, error) {
+			return d.dial(ateletKey, ateletIP)
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		// The flight hands every caller the same entry without a ref; each
+		// caller takes its own here.
+		if c := dialed.(*ateletConn); d.acquire(c) {
+			return c.conn, d.releaseFunc(c), nil
+		}
+	}
+	return nil, nil, fmt.Errorf("atelet %q connection on node %q was evicted before use %d times", ateletKey, nodeName, maxAcquireAttempts)
+}
+
+// acquireCached takes a ref on the pooled connection for ateletKey if it was
+// dialed on ateletIP. A connection pooled on a different IP belongs to a pod
+// that kept its UID and moved, so it is evicted — closing now if idle, else
+// draining — and reported as a miss.
+func (d *AteletDialer) acquireCached(ateletKey, ateletIP string) (*ateletConn, bool) {
 	var toClose []*grpc.ClientConn
 	defer func() { closeConns(toClose) }()
 
 	d.mu.Lock()
-	if cached, ok := d.ateletConns.Get(ateletKey); ok {
-		if c := cached.(*ateletConn); c.ip == ateletIP {
-			c.refs++
-			d.mu.Unlock()
-			return c.conn, d.releaseFunc(c), nil
-		}
-		// Evict the stale-IP connection; it closes immediately after mu unlocks
-		// if idle, or drains until its last active caller releases it.
-		d.ateletConns.Remove(ateletKey)
-		toClose = append(toClose, d.takePendingCloseLocked()...)
+	defer d.mu.Unlock()
+
+	cached, ok := d.ateletConns.Get(ateletKey)
+	if !ok {
+		return nil, false
+	}
+	if c := cached.(*ateletConn); c.ip == ateletIP {
+		c.refs++
+		return c, true
+	}
+	d.ateletConns.Remove(ateletKey)
+	toClose = d.takePendingCloseLocked()
+	return nil, false
+}
+
+// acquire takes a ref on c unless it has already been evicted, in which case
+// it may be closed and the caller must dial again.
+func (d *AteletDialer) acquire(c *ateletConn) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if c.evicted {
+		return false
+	}
+	c.refs++
+	return true
+}
+
+// dial builds a connection to the atelet ateletKey on ateletIP and pools it,
+// without taking a ref. It runs inside dialFlight, with d.mu held only for
+// the pool lookup and insert.
+func (d *AteletDialer) dial(ateletKey, ateletIP string) (*ateletConn, error) {
+	// A caller that missed just as an earlier flight was finishing is served
+	// from the pool here rather than dialing a second time.
+	if c, ok := d.peekCached(ateletKey, ateletIP); ok {
+		return c, nil
 	}
 
-	creds, err := d.dialCredentials(string(selectedAtelet.ObjectMeta.UID))
+	creds, err := d.dialCredentials(ateletKey)
 	if err != nil {
-		d.mu.Unlock()
-		return nil, nil, fmt.Errorf("while building atelet credentials: %w", err)
+		return nil, fmt.Errorf("while building atelet credentials: %w", err)
 	}
 
 	dialOpts := []grpc.DialOption{
@@ -263,16 +331,37 @@ func (d *AteletDialer) DialForAteletOnNode(nodeName string) (*grpc.ClientConn, f
 		dialOpts...,
 	)
 	if err != nil {
-		d.mu.Unlock()
-		return nil, nil, fmt.Errorf("while creating atelet gRPC client connection: %w", err)
+		return nil, fmt.Errorf("while creating atelet gRPC client connection: %w", err)
 	}
 
-	entry := &ateletConn{ip: ateletIP, conn: conn, refs: 1}
-	d.ateletConns.Add(ateletKey, entry)
-	toClose = append(toClose, d.takePendingCloseLocked()...)
-	d.mu.Unlock()
+	var toClose []*grpc.ClientConn
+	defer func() { closeConns(toClose) }()
 
-	return conn, d.releaseFunc(entry), nil
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	// Remove first: Add over an existing key replaces the value without
+	// running the eviction func, so a connection displaced that way — pooled
+	// for this UID by a flight on another IP — would never drain or close.
+	d.ateletConns.Remove(ateletKey)
+	entry := &ateletConn{ip: ateletIP, conn: conn}
+	d.ateletConns.Add(ateletKey, entry)
+	toClose = d.takePendingCloseLocked()
+	return entry, nil
+}
+
+// peekCached returns the pooled, unevicted connection for ateletKey if it was
+// dialed on ateletIP, without taking a ref.
+func (d *AteletDialer) peekCached(ateletKey, ateletIP string) (*ateletConn, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	cached, ok := d.ateletConns.Get(ateletKey)
+	if !ok {
+		return nil, false
+	}
+	c := cached.(*ateletConn)
+	return c, c.ip == ateletIP && !c.evicted
 }
 
 func buildTLSConfig(ateletSPIFFEID, clientBundlePath, serverCAPath, expectedPodUID string) (*tls.Config, error) {
