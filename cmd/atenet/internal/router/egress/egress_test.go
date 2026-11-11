@@ -16,15 +16,10 @@ package egress
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"math/big"
 	"net"
 	"net/url"
 	"path"
@@ -47,6 +42,7 @@ import (
 	"go.ate.dev/substrate/internal/egresspolicy"
 	"go.ate.dev/substrate/internal/resources"
 	"go.ate.dev/substrate/internal/substratex509"
+	"go.ate.dev/substrate/internal/testca"
 )
 
 const (
@@ -54,45 +50,6 @@ const (
 	testEgressActor    = "my-actor"
 	testEgressActorUID = "1b4e28ba-2fa1-11d2-883f-0016d3cca427"
 )
-
-// testCA is a throwaway CA standing in for the actor-identity CA.
-type testCA struct {
-	cert *x509.Certificate
-	key  *ecdsa.PrivateKey
-}
-
-func newTestCA(t *testing.T, commonName string) *testCA {
-	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generating CA key: %v", err)
-	}
-	template := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: commonName},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
-		KeyUsage:              x509.KeyUsageCertSign,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("creating CA certificate: %v", err)
-	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatalf("parsing CA certificate: %v", err)
-	}
-	return &testCA{cert: cert, key: key}
-}
-
-// loadRoots is an actor-identity roots loader for New that trusts only ca.
-func (ca *testCA) loadRoots() (*x509.CertPool, error) {
-	pool := x509.NewCertPool()
-	pool.AddCert(ca.cert)
-	return pool, nil
-}
 
 // actorCertOptions mutates the leaf template so each test can break exactly one
 // property of an otherwise-valid actor certificate.
@@ -102,48 +59,22 @@ type actorCertOptions struct {
 
 // issueActorCert mints a leaf off ca, mirroring what ateapi's actoridentity
 // service produces.
-func (ca *testCA) issueActorCert(t *testing.T, spiffeURI string, opts actorCertOptions) *x509.Certificate {
+func issueActorCert(t *testing.T, ca *testca.CA, spiffeURI string, opts actorCertOptions) *x509.Certificate {
 	t.Helper()
-	cert, err := x509.ParseCertificate(ca.issueActorCertDER(t, spiffeURI, opts))
+	cert, err := x509.ParseCertificate(issueActorCertDER(t, ca, spiffeURI, opts))
 	if err != nil {
 		t.Fatalf("parsing leaf certificate: %v", err)
 	}
 	return cert
 }
 
-func (ca *testCA) issueActorCertDER(t *testing.T, spiffeURI string, opts actorCertOptions) []byte {
+func issueActorCertDER(t *testing.T, ca *testca.CA, spiffeURI string, opts actorCertOptions) []byte {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("generating leaf key: %v", err)
-	}
-
-	spiffeParsed, err := url.Parse(spiffeURI)
-	if err != nil {
-		t.Fatalf("parsing SPIFFE URI: %v", err)
-	}
-
-	template := &x509.Certificate{
-		SerialNumber:          big.NewInt(2),
-		Subject:               pkix.Name{CommonName: testEgressActor},
-		URIs:                  []*url.URL{spiffeParsed},
-		NotBefore:             time.Now().Add(-5 * time.Minute),
-		NotAfter:              time.Now().Add(time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-		BasicConstraintsValid: true,
-		IsCA:                  false,
-	}
-
-	if opts.mutate != nil {
-		opts.mutate(template)
-	}
-
-	der, err := x509.CreateCertificate(rand.Reader, template, ca.cert, &key.PublicKey, ca.key)
-	if err != nil {
-		t.Fatalf("signing leaf certificate: %v", err)
-	}
-	return der
+	return ca.Issue(t, testca.Opts{
+		CommonName: testEgressActor,
+		URIs:       []string{spiffeURI},
+		Mutate:     opts.mutate,
+	}).CertDER
 }
 
 // withActorIdentity adds the ActorIdentity extension ateapi puts in a worker
@@ -352,9 +283,9 @@ func wantStatus(t *testing.T, err error, want envoy_type.StatusCode) {
 }
 
 func TestHandleRequestHeadersAllowsVerifiedActor(t *testing.T) {
-	ca := newTestCA(t, "actor-identity-ca")
-	leaf := ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
-	h := egressHandler(ca.loadRoots, runningActor(), nil)
+	ca := testca.New(t, "actor-identity-ca")
+	leaf := issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
+	h := egressHandler(ca.LoadRoots, runningActor(), nil)
 
 	res, err := h.HandleRequestHeaders(context.Background(), egressMetadata(xfccHeader(leaf)))
 	if err != nil {
@@ -380,7 +311,7 @@ func TestHandleRequestHeadersAllowsVerifiedActor(t *testing.T) {
 // A certificate without the extension still opens the tunnel.
 func TestConnectLegAnswersTheActorUID(t *testing.T) {
 	const workerID = "spiffe://substrate-actor.local/worker-for-actor/foo/bar"
-	ca := newTestCA(t, "actor-identity-ca")
+	ca := testca.New(t, "actor-identity-ca")
 	for _, tc := range []struct {
 		name string
 		opts actorCertOptions
@@ -390,8 +321,8 @@ func TestConnectLegAnswersTheActorUID(t *testing.T) {
 		{name: "certificate without the extension", want: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := egressHandler(ca.loadRoots, runningActor(), nil)
-			res, err := h.HandleRequestHeaders(context.Background(), egressMetadata(xfccHeader(ca.issueActorCert(t, workerID, tc.opts))))
+			h := egressHandler(ca.LoadRoots, runningActor(), nil)
+			res, err := h.HandleRequestHeaders(context.Background(), egressMetadata(xfccHeader(issueActorCert(t, ca, workerID, tc.opts))))
 			if err != nil {
 				t.Fatalf("HandleRequestHeaders: %v", err)
 			}
@@ -415,8 +346,8 @@ func dialedPortOf(res extproc.Result) string {
 // The CONNECT opens for any policy with rules and returns the https and
 // tls_passthrough SNI rules for the dialed port, most specific first.
 func TestConnectLegOpensForAnyRules(t *testing.T) {
-	ca := newTestCA(t, "actor-identity-ca")
-	leaf := ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
+	ca := testca.New(t, "actor-identity-ca")
+	leaf := issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
 
 	mitm := func(patterns ...string) []egresspolicy.SNIRule {
 		rules := make([]egresspolicy.SNIRule, len(patterns))
@@ -461,7 +392,7 @@ func TestConnectLegOpensForAnyRules(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			h := New(&egressMockClient{actor: runningActor(), policy: tc.policy}, ca.loadRoots, 0, nil, nil, nil, nil)
+			h := New(&egressMockClient{actor: runningActor(), policy: tc.policy}, ca.LoadRoots, 0, nil, nil, nil, nil)
 			md := egressMetadata(xfccHeader(leaf))
 			md.Host = "93.184.216.34:443"
 			if tc.dialed != "" {
@@ -516,11 +447,11 @@ func sniRulesOf(t *testing.T, res extproc.Result) []egresspolicy.SNIRule {
 // A callout with no filter chain name gets the same answer: the tunnel opens,
 // and an actor without a policy is refused.
 func TestConnectLegWithoutRequestLegs(t *testing.T) {
-	ca := newTestCA(t, "actor-identity-ca")
-	leaf := ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
+	ca := testca.New(t, "actor-identity-ca")
+	leaf := issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
 	certificate := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}))
 
-	h := New(&egressMockClient{actor: runningActor(), policy: httpPolicy("api.example.com")}, ca.loadRoots, 0, nil, nil, nil, nil)
+	h := New(&egressMockClient{actor: runningActor(), policy: httpPolicy("api.example.com")}, ca.LoadRoots, 0, nil, nil, nil, nil)
 	res, err := h.HandleRequestHeaders(context.Background(), agentgatewayEgressMetadata(certificate))
 	if err != nil {
 		t.Fatalf("HandleRequestHeaders() error = %v, want the tunnel to open", err)
@@ -528,15 +459,15 @@ func TestConnectLegWithoutRequestLegs(t *testing.T) {
 	if got := dialedPortOf(res); got != "80" {
 		t.Errorf("dialed port = %q, want %q", got, "80")
 	}
-	h = New(&egressMockClient{actor: runningActor()}, ca.loadRoots, 0, nil, nil, nil, nil)
+	h = New(&egressMockClient{actor: runningActor()}, ca.LoadRoots, 0, nil, nil, nil, nil)
 	_, err = h.HandleRequestHeaders(context.Background(), agentgatewayEgressMetadata(certificate))
 	wantStatus(t, err, envoy_type.StatusCode_Forbidden)
 }
 
 func TestHandleRequestHeadersAllowsAgentgatewayCertificateAttribute(t *testing.T) {
-	ca := newTestCA(t, "actor-identity-ca")
-	leaf := ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
-	h := egressHandler(ca.loadRoots, runningActor(), nil)
+	ca := testca.New(t, "actor-identity-ca")
+	leaf := issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
+	h := egressHandler(ca.LoadRoots, runningActor(), nil)
 
 	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})
 	if _, err := h.HandleRequestHeaders(context.Background(), agentgatewayEgressMetadata(string(certificate))); err != nil {
@@ -547,8 +478,8 @@ func TestHandleRequestHeadersAllowsAgentgatewayCertificateAttribute(t *testing.T
 // Every way an actor certificate can fail to prove an identity has to end in a
 // denial, never in a tunnel.
 func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
-	ca := newTestCA(t, "actor-identity-ca")
-	otherCA := newTestCA(t, "some-other-ca")
+	ca := testca.New(t, "actor-identity-ca")
+	otherCA := testca.New(t, "some-other-ca")
 
 	tests := []struct {
 		name string
@@ -563,14 +494,14 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 		{
 			name: "signed by an unknown CA",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(otherCA.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{}))
+				return xfccHeader(issueActorCert(t, otherCA, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{}))
 			},
 			want: envoy_type.StatusCode_Forbidden,
 		},
 		{
 			name: "expired",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
 					c.NotBefore = time.Now().Add(-2 * time.Hour)
 					c.NotAfter = time.Now().Add(-time.Hour)
 				}}))
@@ -580,7 +511,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 		{
 			name: "not yet valid",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
 					c.NotBefore = time.Now().Add(time.Hour)
 					c.NotAfter = time.Now().Add(2 * time.Hour)
 				}}))
@@ -590,7 +521,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 		{
 			name: "no ClientAuth EKU",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
 					c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
 				}}))
 			},
@@ -599,7 +530,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 		{
 			name: "is a CA certificate",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
 					c.IsCA = true
 					c.KeyUsage |= x509.KeyUsageCertSign
 				}}))
@@ -609,7 +540,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 		{
 			name: "no URI SANs",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
 					c.URIs = nil
 				}}))
 			},
@@ -618,14 +549,14 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 		{
 			name: "ActorIdentity extension names another actor",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", withActorIdentity(t, "foo", "other-actor", testEgressActorUID)))
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", withActorIdentity(t, "foo", "other-actor", testEgressActorUID)))
 			},
 			want: envoy_type.StatusCode_Forbidden,
 		},
 		{
 			name: "multiple URI SANs",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
 					c.URIs = append(c.URIs, &url.URL{
 						Scheme: "spiffe",
 						Host:   "substrate-actor.local",
@@ -638,7 +569,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 		{
 			name: "non-spiffe URI scheme",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
 					c.URIs = []*url.URL{{
 						Scheme: "https",
 						Host:   "substrate-actor.local",
@@ -651,7 +582,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 		{
 			name: "empty trust domain",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
 					c.URIs = []*url.URL{{
 						Scheme: "spiffe",
 						Host:   "",
@@ -664,7 +595,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 		{
 			name: "non-worker actor SPIFFE URI",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
 					c.URIs = []*url.URL{{
 						Scheme: "spiffe",
 						Host:   "substrate-actor.local",
@@ -677,7 +608,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 		{
 			name: "malformed SPIFFE URI path (too few segments)",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
 					c.URIs = []*url.URL{{
 						Scheme: "spiffe",
 						Host:   "substrate-actor.local",
@@ -690,7 +621,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 		{
 			name: "malformed SPIFFE URI path (extra segment)",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
 					c.URIs = []*url.URL{{
 						Scheme: "spiffe",
 						Host:   "substrate-actor.local",
@@ -703,7 +634,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 		{
 			name: "invalid atespace resource name in SPIFFE URI",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
 					c.URIs = []*url.URL{{
 						Scheme: "spiffe",
 						Host:   "substrate-actor.local",
@@ -716,7 +647,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 		{
 			name: "invalid actor resource name in SPIFFE URI",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) {
 					c.URIs = []*url.URL{{
 						Scheme: "spiffe",
 						Host:   "substrate-actor.local",
@@ -731,7 +662,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 			// elements means we can no longer tell which one is our peer.
 			name: "two XFCC elements",
 			xfcc: func(t *testing.T) string {
-				leaf := ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
+				leaf := issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
 				return xfccHeader(leaf) + "," + xfccHeader(leaf)
 			},
 			want: envoy_type.StatusCode_Forbidden,
@@ -746,7 +677,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 		{
 			name: "no URI SAN at all",
 			xfcc: func(t *testing.T) string {
-				return xfccHeader(ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) { c.URIs = nil }}))
+				return xfccHeader(issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{mutate: func(c *x509.Certificate) { c.URIs = nil }}))
 			},
 			want: envoy_type.StatusCode_Forbidden,
 		},
@@ -761,7 +692,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			h := egressHandler(ca.loadRoots, runningActor(), nil)
+			h := egressHandler(ca.LoadRoots, runningActor(), nil)
 			_, err := h.HandleRequestHeaders(context.Background(), egressMetadata(tc.xfcc(t)))
 			wantStatus(t, err, tc.want)
 		})
@@ -771,7 +702,7 @@ func TestHandleRequestHeadersRejectsBadCertificates(t *testing.T) {
 // The certificate authenticates; these cover what the control plane says about
 // the actor it names.
 func TestHandleRequestHeadersAuthorization(t *testing.T) {
-	ca := newTestCA(t, "actor-identity-ca")
+	ca := testca.New(t, "actor-identity-ca")
 
 	tests := []struct {
 		name  string
@@ -805,8 +736,8 @@ func TestHandleRequestHeadersAuthorization(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			h := egressHandler(ca.loadRoots, tc.actor, tc.err)
-			leaf := ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
+			h := egressHandler(ca.LoadRoots, tc.actor, tc.err)
+			leaf := issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
 			_, err := h.HandleRequestHeaders(context.Background(), egressMetadata(xfccHeader(leaf)))
 			wantStatus(t, err, tc.want)
 		})
@@ -817,7 +748,7 @@ func TestHandleRequestHeadersAuthorization(t *testing.T) {
 // or restoring there and may fetch what it needs to become ready; every other
 // state has left its worker or is leaving it.
 func TestHandleRequestHeadersActorState(t *testing.T) {
-	ca := newTestCA(t, "actor-identity-ca")
+	ca := testca.New(t, "actor-identity-ca")
 	allowed := map[ateapi.ActorState]bool{
 		ateapi.ActorState_ACTOR_STATE_RESUMING: true,
 		ateapi.ActorState_ACTOR_STATE_RUNNING:  true,
@@ -830,8 +761,8 @@ func TestHandleRequestHeadersActorState(t *testing.T) {
 		t.Run(state.String(), func(t *testing.T) {
 			actor := runningActor()
 			actor.Status.State = state
-			h := egressHandler(ca.loadRoots, actor, nil)
-			leaf := ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
+			h := egressHandler(ca.LoadRoots, actor, nil)
+			leaf := issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
 			_, err := h.HandleRequestHeaders(context.Background(), egressMetadata(xfccHeader(leaf)))
 			if allowed[state] {
 				if err != nil {
@@ -848,8 +779,8 @@ func TestHandleRequestHeadersActorState(t *testing.T) {
 // unauthenticated traffic. An ingress-only router has no CA configured, and a
 // configured bundle can become unreadable after startup.
 func TestHandleRequestHeadersWithoutUsableCA(t *testing.T) {
-	ca := newTestCA(t, "actor-identity-ca")
-	leaf := ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
+	ca := testca.New(t, "actor-identity-ca")
+	leaf := issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
 
 	tests := []struct {
 		name      string
@@ -877,16 +808,16 @@ func TestHandleRequestHeadersWithoutUsableCA(t *testing.T) {
 
 // A rotated actor-identity CA applies to the next CONNECT without a restart.
 func TestHandleRequestHeadersPicksUpRotatedCA(t *testing.T) {
-	oldCA := newTestCA(t, "actor-identity-ca")
-	newCA := newTestCA(t, "actor-identity-ca-rotated")
-	leaf := newCA.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
-	load := oldCA.loadRoots
+	oldCA := testca.New(t, "actor-identity-ca")
+	newCA := testca.New(t, "actor-identity-ca-rotated")
+	leaf := issueActorCert(t, newCA, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
+	load := oldCA.LoadRoots
 	h := egressHandler(func() (*x509.CertPool, error) { return load() }, runningActor(), nil)
 
 	_, err := h.HandleRequestHeaders(context.Background(), egressMetadata(xfccHeader(leaf)))
 	wantStatus(t, err, envoy_type.StatusCode_Forbidden)
 
-	load = newCA.loadRoots
+	load = newCA.LoadRoots
 	if _, err := h.HandleRequestHeaders(context.Background(), egressMetadata(xfccHeader(leaf))); err != nil {
 		t.Fatalf("HandleRequestHeaders() after rotation error = %v, want nil", err)
 	}
@@ -895,9 +826,9 @@ func TestHandleRequestHeadersPicksUpRotatedCA(t *testing.T) {
 // atunnel always sends the address the actor's kernel dialed; a name here is
 // not a tunnel this gateway can carry, and is refused where it can still say so.
 func TestHandleRequestHeadersRejectsNonAddressAuthority(t *testing.T) {
-	ca := newTestCA(t, "actor-identity-ca")
-	leaf := ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
-	h := egressHandler(ca.loadRoots, runningActor(), nil)
+	ca := testca.New(t, "actor-identity-ca")
+	leaf := issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
+	h := egressHandler(ca.LoadRoots, runningActor(), nil)
 
 	for _, authority := range []string{"example.com:443", "93.184.216.34", ""} {
 		md := egressMetadata(xfccHeader(leaf))
@@ -909,9 +840,9 @@ func TestHandleRequestHeadersRejectsNonAddressAuthority(t *testing.T) {
 }
 
 func TestHandleRequestHeadersRejectsNonConnect(t *testing.T) {
-	ca := newTestCA(t, "actor-identity-ca")
-	leaf := ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
-	h := egressHandler(ca.loadRoots, runningActor(), nil)
+	ca := testca.New(t, "actor-identity-ca")
+	leaf := issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
+	h := egressHandler(ca.LoadRoots, runningActor(), nil)
 
 	md := egressMetadata(xfccHeader(leaf))
 	md.Method = "GET"
@@ -924,11 +855,11 @@ func TestHandleRequestHeadersRejectsNonConnect(t *testing.T) {
 // PEM bodies routinely contain '+'. Decoding the header as a query string would
 // turn those into spaces and corrupt the DER, so pin the round trip.
 func TestParseXFCCChainPreservesPlusInPEM(t *testing.T) {
-	ca := newTestCA(t, "actor-identity-ca")
+	ca := testca.New(t, "actor-identity-ca")
 	// Serials differ per certificate, so mint until one encodes with a '+'.
 	var leaf *x509.Certificate
 	for i := 0; i < 50; i++ {
-		candidate := ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
+		candidate := issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
 		if strings.Contains(string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: candidate.Raw})), "+") {
 			leaf = candidate
 			break
@@ -948,10 +879,10 @@ func TestParseXFCCChainPreservesPlusInPEM(t *testing.T) {
 }
 
 func TestParseXFCCChainIncludesIntermediates(t *testing.T) {
-	ca := newTestCA(t, "actor-identity-ca")
-	leaf := ca.issueActorCert(t, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
+	ca := testca.New(t, "actor-identity-ca")
+	leaf := issueActorCert(t, ca, "spiffe://substrate-actor.local/worker-for-actor/foo/bar", actorCertOptions{})
 
-	chain, err := parseXFCCChain(xfccHeader(leaf, ca.cert))
+	chain, err := parseXFCCChain(xfccHeader(leaf, ca.Cert))
 	if err != nil {
 		t.Fatalf("parseXFCCChain() error = %v", err)
 	}
