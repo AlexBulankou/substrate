@@ -41,6 +41,7 @@ import (
 	"go.ate.dev/substrate/api/credprovider/v1"
 	"go.ate.dev/substrate/cmd/atenet/internal/router/egress/actorjwt"
 	"go.ate.dev/substrate/cmd/atenet/internal/router/extproc"
+	"go.ate.dev/substrate/internal/testca"
 )
 
 // certMockClient signs MintActorCertificate CSRs off ca for an hour, backdated
@@ -50,7 +51,7 @@ import (
 // CSR's.
 type certMockClient struct {
 	*egressMockClient
-	ca        *testCA
+	ca        *testca.CA
 	certCalls atomic.Int32
 	lastCert  atomic.Pointer[ateapi.MintActorCertificateRequest]
 	certErr   error
@@ -84,16 +85,16 @@ func (m *certMockClient) MintActorCertificate(ctx context.Context, req *ateapi.M
 		pub = &other.PublicKey
 	}
 	now := time.Now()
-	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+	der, err := m.ca.Sign(&x509.Certificate{
 		SerialNumber: big.NewInt(int64(n)),
 		NotBefore:    now.Add(-actorCertSkew),
 		NotAfter:     now.Add(time.Hour),
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-	}, m.ca.cert, pub, m.ca.key)
+	}, pub)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	return &ateapi.MintActorCertificateResponse{ActorCertificates: [][]byte{der, m.ca.cert.Raw}}, nil
+	return &ateapi.MintActorCertificateResponse{ActorCertificates: [][]byte{der, m.ca.Cert.Raw}}, nil
 }
 
 // clientCertPolicy is an https rule for api.example.com that presents the
@@ -122,7 +123,7 @@ func credentialCertSource(uri string) *ateapi.ClientCertificateSource {
 func newCertMockClient(t *testing.T, policy *ateapi.EgressPolicy) *certMockClient {
 	return &certMockClient{
 		egressMockClient: &egressMockClient{actor: runningActor(), policy: policy},
-		ca:               newTestCA(t, "actor-identity-ca"),
+		ca:               testca.New(t, "actor-identity-ca"),
 	}
 }
 
@@ -316,17 +317,17 @@ func clientCertBundle(t *testing.T, notBefore, notAfter time.Time) []byte {
 
 func clientCertBundleOnCurve(t *testing.T, curve elliptic.Curve, notBefore, notAfter time.Time) []byte {
 	t.Helper()
-	ca := newTestCA(t, "origin-client-ca")
+	ca := testca.New(t, "origin-client-ca")
 	key, err := ecdsa.GenerateKey(curve, rand.Reader)
 	if err != nil {
 		t.Fatalf("generating key: %v", err)
 	}
-	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+	der, err := ca.Sign(&x509.Certificate{
 		SerialNumber: big.NewInt(7),
 		NotBefore:    notBefore,
 		NotAfter:     notAfter,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-	}, ca.cert, &key.PublicKey, ca.key)
+	}, &key.PublicKey)
 	if err != nil {
 		t.Fatalf("signing certificate: %v", err)
 	}
