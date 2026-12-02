@@ -171,7 +171,11 @@ func TestDialOptionsReloadsCAFile(t *testing.T) {
 		t.Fatalf("health check against the rotated server's cert succeeded before trusting its CA, want a handshake failure")
 	}
 
-	writeFile(t, caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rotatedCA.certDER}))
+	// Rotate the way a projected volume does: a new file swapped in by
+	// rename. The CA pool cache keys on (inode, size, mtime), so an in-place
+	// rewrite of a same-length PEM within one mtime tick is not a rotation
+	// it is designed to see.
+	replaceFile(t, caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rotatedCA.certDER}))
 
 	if code := healthCheckCode(ctx, t, rotatedLis.Addr().String(), opts); code != codes.OK {
 		t.Fatalf("health check code = %v after the CA rotation, want %v", code, codes.OK)
@@ -282,5 +286,15 @@ func writeFile(t *testing.T, path string, data []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+// replaceFile atomically replaces path with a new file holding data.
+func replaceFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	tmp := path + ".new"
+	writeFile(t, tmp, data)
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatalf("rename %s to %s: %v", tmp, path, err)
 	}
 }
