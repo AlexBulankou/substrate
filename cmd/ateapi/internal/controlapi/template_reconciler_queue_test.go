@@ -44,7 +44,7 @@ import (
 // to take.
 func enqueuedReconciler(t *testing.T, persistence *fakeTemplateStore) *ActorTemplateReconciler {
 	t.Helper()
-	r := newTestTemplateReconciler(persistence, &fakeGoldenControl{})
+	r := newTestTemplateReconciler(t, persistence, &fakeGoldenControl{})
 	r.queue.Add(testTemplateRef)
 	return r
 }
@@ -53,7 +53,7 @@ func enqueuedReconciler(t *testing.T, persistence *fakeTemplateStore) *ActorTemp
 // condition of the runWorker loop.  If a shut-down queue reported anything but
 // quit, runWorker would spin on a dead queue for the life of the process.
 func TestProcessNextWorkItemReturnsFalseOnceTheQueueShutsDown(t *testing.T) {
-	r := newTestTemplateReconciler(newFakeTemplateStore(), &fakeGoldenControl{})
+	r := newTestTemplateReconciler(t, newFakeTemplateStore(), &fakeGoldenControl{})
 	r.queue.ShutDown()
 
 	if r.processNextWorkItem(context.Background()) {
@@ -157,7 +157,7 @@ func TestProcessNextWorkItemRevisitsATemplateAfterTheDelayItAskedFor(t *testing.
 	// delayed one.
 	persistence := newFakeTemplateStore(testTemplate(withoutWakeupProbe,
 		withSnapshotDeadline(time.Now().Add(50*time.Millisecond))))
-	r := newTestTemplateReconciler(persistence, &fakeGoldenControl{
+	r := newTestTemplateReconciler(t, persistence, &fakeGoldenControl{
 		exists:      true,
 		goldenState: ateapi.ActorState_ACTOR_STATE_RUNNING,
 	})
@@ -195,7 +195,7 @@ func TestProcessNextWorkItemTreatsALeaseConflictAsSomeoneElsesWork(t *testing.T)
 // must keep taking items while any remain, and return once the queue is shut
 // down rather than blocking a goroutine forever.
 func TestRunWorkerDrainsTheQueueAndStopsOnShutdown(t *testing.T) {
-	r := newTestTemplateReconciler(newFakeTemplateStore(), &fakeGoldenControl{})
+	r := newTestTemplateReconciler(t, newFakeTemplateStore(), &fakeGoldenControl{})
 	for _, name := range []string{"template-a", "template-b", "template-c"} {
 		r.queue.Add(resources.ActorTemplateRef{Atespace: testAtespace, Name: name})
 	}
@@ -229,7 +229,7 @@ func TestRunWorkerDrainsTheQueueAndStopsOnShutdown(t *testing.T) {
 // blocked in Get forever and the process never terminates.
 func TestStartReconcilesAStoredTemplateAndShutsDownWithItsContext(t *testing.T) {
 	control := &fakeGoldenControl{}
-	r := newTestTemplateReconciler(newFakeTemplateStore(testTemplate()), control)
+	r := newTestTemplateReconciler(t, newFakeTemplateStore(testTemplate()), control)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	r.Start(ctx)
