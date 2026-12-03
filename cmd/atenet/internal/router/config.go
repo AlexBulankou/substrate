@@ -22,6 +22,7 @@ import (
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 
 	"go.ate.dev/substrate/cmd/atenet/internal/router/ingress"
+	"go.ate.dev/substrate/internal/preview"
 )
 
 type atenetRouter string
@@ -179,6 +180,9 @@ type routerConfig struct {
 	// the cache.
 	EgressPolicyCacheTTL time.Duration
 
+	// Gates are the router's preview gates.
+	Gates *preview.Gates
+
 	// IngressCache configures the ingress-cache filter. It only applies with
 	// the IngressCache preview gate.
 	IngressCache IngressCacheConfig
@@ -188,6 +192,9 @@ type routerConfig struct {
 	// CredentialProvider with no Addresses leaves the injector disabled, so a
 	// request that needs an injection is denied. See egress.Handler.
 	CredentialProvider credentialProviderConfig
+	// TokenExchangeCAFile holds PEM certificates the egress gateway trusts for
+	// token exchange endpoints, in addition to the system roots.
+	TokenExchangeCAFile string
 
 	LogLevel    string
 	MetricsAddr string

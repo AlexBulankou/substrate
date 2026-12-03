@@ -145,7 +145,7 @@ func (w *ActorWorkflow) ensureAteletTerminated(ctx context.Context, actorRef res
 			slog.String("actor", actorRef.Name),
 			slog.String("templateAtespace", actor.GetActorTemplate().GetAtespace()),
 			slog.String("templateName", actor.GetActorTemplate().GetName()))
-		workloadSpec = fallbackWorkloadSpec(actor)
+		workloadSpec = fallbackWorkloadSpec(w.gates, actor)
 	}
 
 	req := &ateletpb.TerminateRequest{
@@ -175,14 +175,14 @@ func (w *ActorWorkflow) ensureAteletTerminated(ctx context.Context, actorRef res
 // unmounts them from the node. A volume with no StorageVolumeId was never
 // provisioned (e.g. the actor failed while PENDING), so there is nothing
 // mounted to name.
-func fallbackWorkloadSpec(actor *ateapi.Actor) *ateletpb.WorkloadSpec {
+func fallbackWorkloadSpec(gates *preview.Gates, actor *ateapi.Actor) *ateletpb.WorkloadSpec {
 	// Given that external volumes has been in the codebase for a while and
 	// its preview-ness is solely around the API, and that the impact of
 	// disabling the gate while in use would be an orphaned volume
 	// attachment, we are NOT checking the ExternalVolumes gate in the
 	// delete/suspend path.
 	spec := &ateletpb.WorkloadSpec{}
-	if preview.IsEnabled(preview.GateExternalVolumes) {
+	if gates.IsEnabled(preview.GateExternalVolumes) {
 		for _, vol := range actor.GetStatus().GetExternalVolumes().GetVolumes() {
 			if vol.GetStorageVolumeId() == "" {
 				continue
@@ -239,7 +239,7 @@ func (w *ActorWorkflow) ensureWorkerReleased(ctx context.Context, actorRef resou
 		return nil
 	})
 	if err != nil {
-		return nil, actorWriteError(actorRef, err)
+		return nil, actorWriteError(actorRef, precondition.UID, err)
 	}
 	return updatedActor, nil
 }
@@ -268,13 +268,13 @@ func (w *ActorWorkflow) ensureMarkedDeleting(ctx context.Context, actorRef resou
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrUIDConflict) {
-			return nil, apierror.Aborted("Actor %s does not have uid %s", actorRef, precondition.UID)
+			return nil, apierror.Aborted("Actor %s does not have uid %s", actorRef, precondition.UID).WithCause(err)
 		}
 		if errors.Is(err, store.ErrVersionConflict) {
-			return nil, apierror.Aborted("concurrent update conflict, please retry")
+			return nil, apierror.Aborted("concurrent update conflict, please retry").WithCause(err)
 		}
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, apierror.NotFound("Actor %s not found", actorRef)
+			return nil, apierror.NotFound("Actor %s not found", actorRef).WithCause(err)
 		}
 		return nil, fmt.Errorf("while marking actor for deletion: %w", err)
 	}
@@ -383,18 +383,18 @@ func (w *ActorWorkflow) finalizeDeleted(ctx context.Context, actor *ateapi.Actor
 	deleted, err := w.store.DeleteActor(ctx, actorRef, precondition)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, apierror.NotFound("Actor %s not found", actorRef)
+			return nil, apierror.NotFound("Actor %s not found", actorRef).WithCause(err)
 		}
 		if errors.Is(err, store.ErrUIDConflict) {
-			return nil, apierror.Aborted("Actor %s does not have uid %s", actorRef, precondition.UID)
+			return nil, apierror.Aborted("Actor %s does not have uid %s", actorRef, precondition.UID).WithCause(err)
 		}
 		if errors.Is(err, store.ErrVersionConflict) {
-			return nil, apierror.Aborted("concurrent update conflict, please retry")
+			return nil, apierror.Aborted("concurrent update conflict, please retry").WithCause(err)
 		}
 		if errors.Is(err, store.ErrFailedPrecondition) {
 			// The release step cleared the Actor's worker assignment, and
 			// only a resume, which refuses a DELETING Actor, sets it again.
-			return nil, apierror.Internal("Actor %s names a worker after its release", actorRef)
+			return nil, apierror.Internal("Actor %s names a worker after its release", actorRef).WithCause(err)
 		}
 		return nil, fmt.Errorf("while deleting actor from DB: %w", err)
 	}

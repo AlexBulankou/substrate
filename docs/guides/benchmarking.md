@@ -23,6 +23,10 @@ scenario ladder, read [observability.md](observability.md).
 > Source the environment configuration file (e.g., `source .ate-dev-env.sh`)
 > first so `PROJECT_ID` etc. are set.
 >
+> The deploy scripts also source `.ate-dev-env.sh` themselves, which overrides
+> anything set in the shell. When driving a cluster other than the one that file
+> describes, set `NO_DEV_ENV=1` and export every setting explicitly instead.
+>
 > **For Local Kind Clusters**: Set `KO_DOCKER_REPO` to the local registry so images are pulled without remote cloud credentials:
 > ```bash
 > export KO_DOCKER_REPO="localhost:5001"
@@ -682,7 +686,8 @@ gcloud storage cat "$RUN/stats.jsonl" | grep '"metric": "ladder_step_'
 ```
 
 `<dest>` is the orchestrator's `--dest`, and its log has the full `RUN` path
-on each `Uploaded ... -> gs://...` line.
+on each `Uploaded ... -> gs://...` line. All runs of one orchestrator invocation
+share its `run_ts`.
 
 ### Isolate Mode
 
@@ -851,6 +856,12 @@ them are checked into the repository.
   [analysis/README.md](../../benchmarking/analysis/README.md#automated-runs)).
 * `server_summary.json`: server-side telemetry harvested from Prometheus,
   including the per-sample bin-packing timeseries.
+* `evaluation.json`: for a test entry with `evaluations`, the run judged
+  against them: a summary verdict, and per evaluation each condition with its
+  CEL expression and verdict and every value its sources read. `stats.jsonl`
+  then also has one `evaluation_<name>` row per evaluation and an
+  `evaluations` row for the summary. Evaluations never change `status.json` or
+  the exit code. See [evaluate/README.md](../../benchmarking/evaluate/README.md).
 
 ### Density frontiers
 
@@ -927,6 +938,15 @@ actually did, independent of what the load generator reported.
 * `pod_psi.cpu_stall_pct`, `mem_stall_pct`, `io_stall_pct`: the same for each
   worker pod's cgroup slice, which also holds its gVisor sandbox, with every
   pod's samples pooled. `pod_psi.pods` is how many pods were seen.
+* `node_disk.read_mb_s`, `write_mb_s`: disk throughput in MiB/s per device
+  (such as `/dev/nvme0n1`) on the nodes hosting a worker pod, from cAdvisor's
+  `container_fs_{reads,writes}_bytes_total` on the root cgroup, with every
+  node's samples pooled per device. Every device cAdvisor reports is kept,
+  including `/dev/root`, which can read 0 while the disk holding it carries the
+  traffic. `node_disk.nodes` is how many nodes were seen. In `stats.jsonl` the
+  keys name the device without `/dev/`, as in
+  `node_disk_nvme0n1_write_p99_mb_s`. A device's keys are absent when it was
+  never seen, and `null` when it was seen only outside the steady-state window.
 * `snapshots.size_p50_mb` through `size_p99_mb`: actor memory image sizes.
 * `snapshots.size_avg_mb`: mean memory image size.
 * `snapshots.restore_p50_s` through `restore_p99_s`, `restore_mean_s`, and the
@@ -973,6 +993,20 @@ actually did, independent of what the load generator reported.
   `--actor-stats-poll-interval` (default 1m), so these move in steps of a
   minute or more. `actor` matches one worker pod's actors only when the node
   runs one worker pod.
+* `cpu.node`, `worker`, `atelet`, `actor`: CPU cores used, in the shape of
+  `working_set` with `total_cores` and `max_cores`. `node`, `worker` and
+  `atelet` are one-minute rates from cAdvisor. `worker` is the whole worker
+  pod: its actors and the suspend, restore and sandbox work done for them.
+  `actor` is the actors' own CPU time as the atelet reports it
+  (`ate_actor_stats_cpu_time_seconds_total`), a three-minute rate per atelet
+  with every template summed. The longer window flattens short peaks, so
+  compare `actor` with the other blocks by p50, not by p99 or `max`. `actor`
+  can undercount: an activation loses the CPU it used after the atelet's last
+  sample of it, so a short one can lose most of it (see the note on
+  `ate.actor.stats.cpu.time` in
+  [`metrics.yaml`](../metrics/registry/metrics.yaml)). In a run with many
+  suspends and resumes, `worker` minus `actor` then overstates the work done
+  outside the actors.
 * `oom_events.node`, `pod`: OOM kills over the run, from cAdvisor's
   `container_oom_events_total`. `node` counts only global OOMs. `pod` counts
   kills inside a worker pod (actor sandboxes and the worker container) and is
@@ -1005,18 +1039,18 @@ starts when the fill ends instead (see
 [Analyzing a Turnover Run](#analyzing-a-turnover-run)).
 Counts, means and `checkpoint_mb_s` come from the growth of the histogram's sum
 and count across the window, and the size, restore and checkpoint percentiles
-are interpolated inside its buckets. PSI is a one-minute rolling average read
-every 10s.
+are interpolated inside its buckets. PSI and disk throughput are one-minute
+rolling averages read every 10s.
 
 The atelet exports before Prometheus scrapes it, so the harvest waits
 `--atelet-lag-s` seconds (default 70, enough for the OTel SDK's 60s default
-export and a 10s scrape) and reads the snapshot, `active_actors` and actor
-working set windows half that late, stamping `active_actors` and actor
-working set points back by the same amount. The window ends at the last
-full-load sample, so teardown suspends are left out.
+export and a 10s scrape) and reads the snapshot, `active_actors`, actor
+working set and actor CPU windows half that late, stamping `active_actors`,
+actor working set and actor CPU points back by the same amount. The window
+ends at the last full-load sample, so teardown suspends are left out.
 
 `metadata.start_ts` and `end_ts` bound the whole run, which the packing,
-`active_actors` and `working_set` timeseries cover. `steady_start_ts` and
+`active_actors`, `working_set` and `cpu` timeseries cover. `steady_start_ts` and
 `steady_end_ts` bound the steady-state window. A flat subset of the numbers
 also goes into a `server_summary` row in `stats.jsonl`.
 
