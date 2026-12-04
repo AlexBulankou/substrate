@@ -279,6 +279,13 @@ func TestBuildServerTLSConfigReloadsCACertsWithoutRestart(t *testing.T) {
 	}
 
 	writeCA(t, path, "ca-two")
+	// The pool cache keys on (inode, mtime, size). An in-place rewrite with
+	// an equal-length cert inside one coarse mtime tick matches all three, so
+	// move mtime forward explicitly; a real rotation swaps the file instead.
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatalf("Chtimes(%s) error = %v", path, err)
+	}
 
 	after, err := cfg.GetConfigForClient(nil)
 	if err != nil {
