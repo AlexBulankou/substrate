@@ -172,6 +172,13 @@ func TestDialOptionsReloadsCAFile(t *testing.T) {
 	}
 
 	writeFile(t, caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rotatedCA.certDER}))
+	// The pool cache keys on (inode, mtime, size). An in-place rewrite with
+	// an equal-length cert inside one coarse mtime tick matches all three, so
+	// move mtime forward explicitly; a real rotation swaps the file instead.
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(caFile, future, future); err != nil {
+		t.Fatalf("Chtimes(%s) error = %v", caFile, err)
+	}
 
 	if code := healthCheckCode(ctx, t, rotatedLis.Addr().String(), opts); code != codes.OK {
 		t.Fatalf("health check code = %v after the CA rotation, want %v", code, codes.OK)
