@@ -171,7 +171,15 @@ func TestDialOptionsReloadsCAFile(t *testing.T) {
 		t.Fatalf("health check against the rotated server's cert succeeded before trusting its CA, want a handshake failure")
 	}
 
-	writeFile(t, caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rotatedCA.certDER}))
+	// Rotate the way kubelet's atomic projection does: write a sibling and
+	// rename it over the original. An in-place rewrite of a same-size bundle
+	// inside one mtime tick leaves the file's identity, mtime and size all
+	// unchanged, so a stat-keyed cache cannot see it, and the test flaked.
+	rotatedFile := caFile + ".rotated"
+	writeFile(t, rotatedFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rotatedCA.certDER}))
+	if err := os.Rename(rotatedFile, caFile); err != nil {
+		t.Fatalf("rename %s over %s: %v", rotatedFile, caFile, err)
+	}
 
 	if code := healthCheckCode(ctx, t, rotatedLis.Addr().String(), opts); code != codes.OK {
 		t.Fatalf("health check code = %v after the CA rotation, want %v", code, codes.OK)
