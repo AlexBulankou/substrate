@@ -71,7 +71,13 @@ func TestServerTLSConfigReloadsCACertsWithoutRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetConfigForClient() first call error = %v", err)
 	}
-	if err := os.WriteFile(path, testCertPEM(t), 0o600); err != nil {
+	// Rotate atomically, the way a projected volume does: an in-place rewrite
+	// can keep the inode, size and mtime that the trust pool cache keys on.
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, testCertPEM(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
 		t.Fatal(err)
 	}
 	after, err := cfg.GetConfigForClient(nil)

@@ -310,8 +310,15 @@ func writeCA(t *testing.T, path, cn string) {
 		t.Fatalf("CreateCertificate() error = %v", err)
 	}
 	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	if err := os.WriteFile(path, pemBytes, 0o600); err != nil {
-		t.Fatalf("WriteFile(%s) error = %v", path, err)
+	// Replace the file atomically, the way a projected volume rotates it:
+	// an in-place rewrite can keep the inode, size and mtime that the trust
+	// pool cache keys on, so the cache would correctly keep the old pool.
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, pemBytes, 0o600); err != nil {
+		t.Fatalf("WriteFile(%s) error = %v", tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatalf("Rename(%s, %s) error = %v", tmp, path, err)
 	}
 }
 

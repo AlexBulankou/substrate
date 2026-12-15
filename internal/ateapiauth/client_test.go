@@ -280,7 +280,14 @@ func generateKey(t *testing.T) *ecdsa.PrivateKey {
 
 func writeFile(t *testing.T, path string, data []byte) {
 	t.Helper()
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatalf("write %s: %v", path, err)
+	// Replace the file atomically, the way a projected volume rotates it:
+	// an in-place rewrite can keep the inode, size and mtime that the trust
+	// pool cache keys on, so the cache would correctly keep the old pool.
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		t.Fatalf("write %s: %v", tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatalf("rename %s: %v", path, err)
 	}
 }
