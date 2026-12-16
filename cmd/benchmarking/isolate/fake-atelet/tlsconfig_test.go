@@ -71,7 +71,15 @@ func TestServerTLSConfigReloadsCACertsWithoutRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetConfigForClient() first call error = %v", err)
 	}
-	if err := os.WriteFile(path, testCertPEM(t), 0o600); err != nil {
+	// Swap the rotated CA in by rename, the way a projected volume rotates it:
+	// the CA pool cache keys on (inode, size, mtime), so an in-place rewrite of
+	// a same-length PEM within one mtime tick is not a rotation it is designed
+	// to see.
+	tmp := path + ".new"
+	if err := os.WriteFile(tmp, testCertPEM(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
 		t.Fatal(err)
 	}
 	after, err := cfg.GetConfigForClient(nil)
